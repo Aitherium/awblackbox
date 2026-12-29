@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=77.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "awblackbox"
+version = "0.1.0"
+description = "Zero-Video Perception Flight Recorder & Shadow-Replay Self-Tuner for XR, voice, robotics, and computer-use agents."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Aitherium" }]
+keywords = [
+    "perception",
+    "flight-recorder",
+    "shadow-replay",
+    "self-tuning",
+    "robotics",
+    "xr",
+    "mcp",
+    "zero-video",
+    "ed25519",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Testing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+crypto = ["cryptography>=41.0.0"]
+nacl = ["PyNaCl>=1.5.0"]
+seal = ["awseal>=0.1.0", "cryptography>=41.0.0"]
+dev = ["pytest>=7.0", "cryptography>=41.0.0"]
+
+[project.scripts]
+awblackbox = "awblackbox.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Aitherium/awblackbox"
+Documentation = "https://aitherium.github.io/awblackbox/"
+Repository = "https://github.com/Aitherium/awblackbox.git"
+Issues = "https://github.com/Aitherium/awblackbox/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["awblackbox*"]
+
+[tool.setuptools.package-data]
+awblackbox = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

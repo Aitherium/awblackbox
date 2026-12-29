@@ -1,0 +1,21 @@
+{
+  "schemaVersion": "1",
+  "name": "awblackbox",
+  "description": "Zero-video perception flight recorder and deterministic shadow-replay self-tuner with bounded RAM rings, zero-regression CI gates, Ed25519 flight receipts, CLI, and stdio MCP server.",
+  "url": "https://aitherium.github.io/awblackbox/",
+  "repository": "https://github.com/Aitherium/awblackbox",
+  "kind": "tool",
+  "status": "public",
+  "adopt": "Wrap any real-time perception or control callback with @blackbox.watch to record bounded zero-video telemetry in RAM, shadow-replay candidate config patches with hard zero-regression gates, and verify Ed25519 flight receipts via CLI or stdio MCP.",
+  "pairs_with": [
+    "awseal",
+    "awshare",
+    "awxr",
+    "awvoice",
+    "awvision",
+    "awscreen",
+    "awpack",
+    "awdk"
+  ],
+  "includes": []
+}

@@ -1,0 +1,39 @@
+# awblackbox
+
+> Zero-video perception flight recorder & deterministic shadow-replay self-tuner — bounded RAM rings, zero-regression CI gates, Ed25519 flight receipts, CLI, and stdio MCP (Apache-2.0 open core).
+
+Debugging real-time gesture, voice, robotics, and spatial-UI perception loops with raw video leaks biometric PII, balloons storage, and still leaves engineers guessing threshold changes by hand with no regression proof across past incidents.
+
+## Install
+
+```
+pip install awblackbox
+```
+
+## In Claude Code
+
+- mcp: `awblackbox mcp`
+- command: `awblackbox ci-gate` (awsh)
+
+## Use it in 30 seconds
+
+Wrap any real-time perception or control callback with @blackbox.watch to record bounded zero-video telemetry in RAM, shadow-replay candidate config patches with hard zero-regression gates, and verify Ed25519 flight receipts via CLI or stdio MCP.
+
+## Composes with
+
+- [awseal](https://aitherium.github.io/awseal/) — Sign an artifact so a stranger can verify it.
+- [awshare](https://aitherium.github.io/awshare/) — Publish an artifact and fetch it back verified.
+- [awxr](https://aitherium.github.io/awxr/) — Spatial AR glasses computer-use engine — OLED-black see-through display mode, native Wayland pointer, $1 Air-Runes, 4-bank Stratagems, head IMU, and stdio MCP.
+- [awvoice](https://aitherium.github.io/awvoice/) — Hear and speak — transcribe audio, synthesize a voice.
+- [awvision](https://aitherium.github.io/awvision/) — See an image — describe it, ask it a question, compare two.
+- [awscreen](https://aitherium.github.io/awscreen/) — See this machine — what is on screen, and where to click it.
+- [awpack](https://aitherium.github.io/awpack/) — First-party agent packs — the ones we build, versioned and installable on their own.
+- [awdk](https://aitherium.github.io/awdk/) — Build AI agent fleets — 3 lines, any backend, local or cloud.
+
+## Where it lives
+
+- Repo: https://github.com/Aitherium/awblackbox
+- Docs: https://aitherium.github.io/awblackbox/
+- Manifest (keys + the one-line adoption story): https://aitherium.github.io/awblackbox/aither-manifest.json
+
+Everything Aitherium, in one file for agents: https://aitherium.com/llms.txt
