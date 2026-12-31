@@ -14,12 +14,15 @@ Core guarantees:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
 import ssl
+import tempfile
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Tuple, Union
@@ -139,26 +142,43 @@ class IncidentLibrary:
     def __init__(self, root: Optional[Path] = None) -> None:
         self.root = Path(root).expanduser() if root is not None else default_library_dir()
 
+    def _safe_clip_path(self, clip_id: str) -> Optional[Path]:
+        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(clip_id or "").strip()).lstrip(".")
+        if not safe_id or safe_id.endswith(".receipt"):
+            return None
+        path = self.root / f"{safe_id}.json"
+        try:
+            root_resolved = self.root.resolve()
+            if not path.resolve().is_relative_to(root_resolved):
+                return None
+        except OSError:
+            return None
+        return path
+
     def save_clip(self, clip: ClipLike) -> Path:
         self.root.mkdir(parents=True, exist_ok=True)
         ic = _coerce_clip(clip)
-        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", ic.id)
-        path = self.root / f"{safe_id}.json"
+        path = self._safe_clip_path(ic.id)
+        if path is None:
+            raise ValueError(f"unsafe clip id {ic.id!r}")
         payload = scrub_media_payload(ic.to_dict())
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        tmp.replace(path)
+        content = json.dumps(payload, separators=(",", ":"), ensure_ascii=False) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(self.root))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
         return path
 
     def load_clip(self, clip_id: str) -> Optional[IncidentClip]:
-        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(clip_id or "").strip())
-        if not safe_id:
-            return None
-        p = self.root / f"{safe_id}.json"
-        if not p.is_file():
+        p = self._safe_clip_path(clip_id)
+        if p is None or not p.is_file():
             return None
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
@@ -229,10 +249,9 @@ class IncidentLibrary:
         return clips
 
     def delete_clip(self, clip_id: str) -> bool:
-        safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(clip_id or "").strip())
-        if not safe_id:
+        p = self._safe_clip_path(clip_id)
+        if p is None:
             return False
-        p = self.root / f"{safe_id}.json"
         if p.is_file():
             p.unlink(missing_ok=True)
             p.with_suffix(".receipt.json").unlink(missing_ok=True)
@@ -576,12 +595,29 @@ def _build_fleet_ssl_context() -> Optional[ssl.SSLContext]:
     return None
 
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+
+
+def _is_loopback_url(url: str) -> bool:
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    host = (parsed.hostname or "").strip().lower()
+    return host in _LOOPBACK_HOSTS
+
+
+def _require_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(str(url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"AI endpoint URL must use http:// or https://, got {url!r}")
+    return str(url).strip()
+
+
 def _urlopen_local(req: urllib.request.Request, *, timeout: float) -> Any:
+    _require_http_url(req.full_url)
     if req.full_url.startswith("https://"):
         ctx = _build_fleet_ssl_context()
         if ctx is not None:
-            return urllib.request.urlopen(req, timeout=timeout, context=ctx)
-    return urllib.request.urlopen(req, timeout=timeout)
+            return urllib.request.urlopen(req, timeout=timeout, context=ctx)  # noqa: S310
+    return urllib.request.urlopen(req, timeout=timeout)  # noqa: S310
 
 
 def _extract_ai_reply_text(obj: Dict[str, Any]) -> str:
@@ -678,15 +714,24 @@ def propose_ai_patches(
 
     # 1) Sovereign OpenAI-compatible router lane (AitherMicroScheduler :8150 -> aitherzeal-35b)
     for r_url in router_urls:
+        try:
+            safe_r_url = _require_http_url(r_url)
+        except ValueError as exc:
+            last_err = str(exc)
+            continue
         chat_url = (
-            r_url if r_url.endswith("/v1/chat/completions") else f"{r_url}/v1/chat/completions"
+            safe_r_url
+            if safe_r_url.endswith("/v1/chat/completions")
+            else f"{safe_r_url}/v1/chat/completions"
         )
         r_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "X-Aither-Priority": "interactive",
         }
-        if tok:
+        # Only attach the local daemon token to loopback endpoints so an untrusted
+        # external router_url can never exfiltrate ~/.aither/daemon-token.
+        if tok and _is_loopback_url(chat_url):
             r_headers["X-Aither-Local-Token"] = tok
         r_body = json.dumps(
             {
@@ -709,19 +754,29 @@ def propose_ai_patches(
                 source_used = "aither_router"
                 model_used = str(obj.get("model") or target_model)
                 break
-            last_err = f"router {r_url} returned unparseable reply"
+            last_err = f"router {safe_r_url} returned unparseable reply"
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
 
     # 2) Fallback to local awsh-agent (:10001 /chat)
     if not reply_text:
+        try:
+            safe_base = _require_http_url(base_url)
+        except ValueError as exc:
+            return {
+                "ok": False,
+                "candidates": [],
+                "source": "none",
+                "error": last_err or str(exc),
+            }
+        chat_fallback = f"{safe_base}/chat"
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
-        if tok:
+        if tok and _is_loopback_url(chat_fallback):
             headers["X-Aither-Local-Token"] = tok
         body = json.dumps(
             {"message": f"{sys_msg} {user_msg}", "session_id": "awblackbox-ai-autotune"}
         ).encode("utf-8")
-        req = urllib.request.Request(f"{base_url}/chat", data=body, headers=headers, method="POST")
+        req = urllib.request.Request(chat_fallback, data=body, headers=headers, method="POST")
         try:
             with _urlopen_local(req, timeout=max(1.5, min(5.0, float(timeout_s)))) as resp:
                 obj = json.loads(resp.read().decode("utf-8", errors="ignore") or "{}")

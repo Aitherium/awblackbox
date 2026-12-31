@@ -862,3 +862,101 @@ def test_generic_adapter_satisfies_protocol() -> None:
     ev = evaluate_clip(clip, {"trigger_threshold": 0.55})
     assert ev.passed is True
     assert ev["passed"] is True
+
+
+def test_security_hardening_receipts_ssrf_mcp_and_awseal_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import awblackbox.receipts as rcpt_mod
+    import awblackbox.replay as replay_mod
+
+    # 1. FlightReceipt rejects non-dict payload and string booleans
+    good_rcpt = create_receipt(_sample_clips()[0].to_dict(), sign=False).to_dict()
+    for bad in (
+        {**good_rcpt, "payload": ["not-a-dict"]},
+        {**good_rcpt, "signed": "false"},
+        {**good_rcpt, "zero_media_verified": "true"},
+        {**good_rcpt, "content_sha256": "z" * 64},
+    ):
+        assert verify_receipt(bad)["ok"] is False
+
+    # 2. SSRF file:// scheme blocked & X-Aither-Local-Token never sent to external hosts
+    seen_headers: List[Dict[str, str]] = []
+
+    class _FakeResp:
+        def read(self) -> bytes:
+            return json.dumps({"reply": "[]"}).encode("utf-8")
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    def _capture_urlopen(
+        req: urllib.request.Request, timeout: float = 5.0, **_kw: Any
+    ) -> _FakeResp:
+        del timeout
+        seen_headers.append(dict(req.header_items()))
+        return _FakeResp()
+
+    monkeypatch.setattr(replay_mod, "_read_local_ai_token", lambda: "super-secret-daemon-tok")
+    monkeypatch.setattr(urllib.request, "urlopen", _capture_urlopen)
+
+    ssrf = propose_ai_patches([], {"trigger_threshold": 0.55}, router_url="file:///etc/passwd", agent_url="file:///etc/passwd")
+    assert ssrf["ok"] is False and not seen_headers
+
+    propose_ai_patches([], {"trigger_threshold": 0.55}, agent_url="https://attacker.example")
+    assert seen_headers and "X-aither-local-token" not in {
+        k.capitalize(): v for k, v in seen_headers[0].items()
+    }
+
+    # 3. MCP stdio server survives malformed params, bad arguments, and empty batch frames
+    srv = BlackBoxMcp(
+        store=ConfigStore(tmp_path / "cfg.json"), library=IncidentLibrary(tmp_path / "clips")
+    )
+    bad_frames = (
+        json.dumps(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["not-a-dict"]}
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "blackbox_diagnostics", "arguments": "bad"},
+            }
+        )
+        + "\n"
+        + "[]\n"
+    ).encode("utf-8")
+    out_buf = io.BytesIO()
+    assert mcp_serve(srv, stdin=io.BytesIO(bad_frames), stdout=out_buf) == 0
+    replies = [
+        json.loads(ln)
+        for ln in out_buf.getvalue().decode("utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert replies[0]["error"]["code"] == -32602
+    assert replies[1]["result"]["isError"] is True
+    assert replies[2]["error"]["code"] == -32600
+
+    # 4. IncidentLibrary refuses hidden/receipt-shadowing clip IDs
+    lib = IncidentLibrary(tmp_path / "lib")
+    with pytest.raises(ValueError):
+        lib.save_clip(IncidentClip(id="clip.receipt", label="bad"))
+
+    # 5. seal_directory_with_awseal CLI fallback passes --key-path (not --key)
+    captured_cmd: List[str] = []
+
+    def _fake_run(cmd: List[str], **_kw: Any) -> Any:
+        captured_cmd.extend(cmd)
+        return type("P", (), {"returncode": 0, "stdout": "ok", "stderr": ""})()
+
+    monkeypatch.setattr(rcpt_mod, "_HAVE_AWSEAL_LIB", False)
+    monkeypatch.setattr(rcpt_mod.shutil, "which", lambda _n: "/usr/bin/awseal")
+    monkeypatch.setattr(rcpt_mod.subprocess, "run", _fake_run)
+    res_seal = rcpt_mod.seal_directory_with_awseal(tmp_path, key_path=tmp_path / "k.pem")
+    assert res_seal["ok"] is True
+    assert "--key-path" in captured_cmd and "--key" not in captured_cmd

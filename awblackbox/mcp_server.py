@@ -473,7 +473,17 @@ def handle(srv: BlackBoxMcp, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     method = msg.get("method")
     if mid is None:
         return None
-    params = msg.get("params") or {}
+    raw_params = msg.get("params")
+    if raw_params is None:
+        params: Dict[str, Any] = {}
+    elif isinstance(raw_params, dict):
+        params = raw_params
+    else:
+        return {
+            "jsonrpc": "2.0",
+            "id": mid,
+            "error": {"code": -32602, "message": "invalid params: expected object"},
+        }
 
     def ok(result: Dict[str, Any]) -> Dict[str, Any]:
         return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -500,7 +510,10 @@ def handle(srv: BlackBoxMcp, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if method == "tools/list":
         return ok({"tools": _tools()})
     if method == "tools/call":
-        return ok(srv.call(str(params.get("name")), params.get("arguments")))
+        raw_args = params.get("arguments")
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return ok(_text_result("tool arguments must be a JSON object", error=True))
+        return ok(srv.call(str(params.get("name")), raw_args))
     return {
         "jsonrpc": "2.0",
         "id": mid,
@@ -525,12 +538,57 @@ def serve(srv: BlackBoxMcp, stdin: Any = None, stdout: Any = None) -> int:
             }
         else:
             if isinstance(msg, list):
-                replies = [r for r in (handle(srv, m) for m in msg if isinstance(m, dict)) if r]
-                if replies:
-                    out.write(json.dumps(replies, ensure_ascii=False).encode("utf-8") + b"\n")
-                    out.flush()
-                continue
-            resp = handle(srv, msg) if isinstance(msg, dict) else None
+                if not msg:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {"code": -32600, "message": "invalid request"},
+                    }
+                else:
+                    replies = []
+                    for m in msg:
+                        if not isinstance(m, dict):
+                            replies.append({
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32600, "message": "invalid request"},
+                            })
+                            continue
+                        try:
+                            r = handle(srv, m)
+                        except Exception as exc:
+                            r = {
+                                "jsonrpc": "2.0",
+                                "id": m.get("id"),
+                                "error": {
+                                    "code": -32603,
+                                    "message": f"internal error: {type(exc).__name__}",
+                                },
+                            }
+                        if r is not None:
+                            replies.append(r)
+                    if replies:
+                        out.write(json.dumps(replies, ensure_ascii=False).encode("utf-8") + b"\n")
+                        out.flush()
+                    continue
+            elif isinstance(msg, dict):
+                try:
+                    resp = handle(srv, msg)
+                except Exception as exc:
+                    resp = {
+                        "jsonrpc": "2.0",
+                        "id": msg.get("id"),
+                        "error": {
+                            "code": -32603,
+                            "message": f"internal error: {type(exc).__name__}",
+                        },
+                    }
+            else:
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "invalid request"},
+                }
         if resp is not None:
             out.write(json.dumps(resp, ensure_ascii=False).encode("utf-8") + b"\n")
             out.flush()
