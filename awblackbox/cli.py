@@ -210,19 +210,23 @@ def _cmd_capture(args: argparse.Namespace) -> int:
         return 2
 
     items: List[Any] = []
-    if raw_text.startswith("[") or raw_text.startswith("{"):
-        parsed = json.loads(raw_text)
-        if isinstance(parsed, list):
-            items = parsed
-        elif isinstance(parsed, dict) and isinstance(parsed.get("frames"), list):
-            items = parsed["frames"]
-        elif isinstance(parsed, dict):
-            items = [parsed]
-    else:
-        for ln in raw_text.splitlines():
-            ln = ln.strip()
-            if ln:
-                items.append(json.loads(ln))
+    try:
+        if raw_text.startswith("[") or raw_text.startswith("{"):
+            parsed = json.loads(raw_text)
+            if isinstance(parsed, list):
+                items = parsed
+            elif isinstance(parsed, dict) and isinstance(parsed.get("frames"), list):
+                items = parsed["frames"]
+            elif isinstance(parsed, dict):
+                items = [parsed]
+        else:
+            for ln in raw_text.splitlines():
+                ln = ln.strip()
+                if ln:
+                    items.append(json.loads(ln))
+    except ValueError as exc:
+        _emit({"ok": False, "error": f"invalid JSON input: {exc}"}, as_json=bool(args.json))
+        return 2
 
     for idx, item in enumerate(items):
         t_m = float(item.get("t_mono", item.get("t", idx * (1.0 / 30.0)))) if isinstance(item, dict) else idx * (1.0 / 30.0)

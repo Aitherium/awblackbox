@@ -14,10 +14,12 @@ Honesty rules:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 import warnings
 from dataclasses import dataclass
@@ -62,6 +64,45 @@ except ImportError:
 
 class ReceiptError(RuntimeError):
     """Raised when signing key generation or explicit signing requirements fail."""
+
+
+def _write_secret_file(target: Path, data: bytes, *, overwrite: bool) -> None:
+    """Write secret key bytes with 0600 permissions atomically, refusing symlinks."""
+    if target.is_symlink():
+        raise ReceiptError(f"refusing to write signing key through symlink: {target}")
+    if overwrite:
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+        try:
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError as exc:
+                warnings.warn(f"could not chmod 0600 on {target}: {exc}", RuntimeWarning, stacklevel=3)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    else:
+        try:
+            fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError as exc:
+            raise ReceiptError(
+                f"{target} already exists — pass overwrite=True only if you intend to rotate keys"
+            ) from exc
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(target, 0o600)
+        except OSError as exc:
+            warnings.warn(f"could not chmod 0600 on {target}: {exc}", RuntimeWarning, stacklevel=3)
 
 
 def canonical_json_bytes(payload: Any) -> bytes:
@@ -120,6 +161,8 @@ def generate_ed25519_keypair(
 ) -> Dict[str, Any]:
     """Generate a new Ed25519 private key file (PKCS8 PEM or raw hex for PyNaCl)."""
     target = Path(path or DEFAULT_KEY_PATH).expanduser()
+    if target.is_symlink():
+        raise ReceiptError(f"refusing to write signing key through symlink: {target}")
     if target.exists() and not overwrite:
         raise ReceiptError(
             f"{target} already exists — pass overwrite=True only if you intend to rotate keys"
@@ -144,11 +187,7 @@ def generate_ed25519_keypair(
             format=_crypto_ser.PrivateFormat.PKCS8,
             encryption_algorithm=_crypto_ser.NoEncryption(),
         )
-        target.write_bytes(pem)
-        try:
-            os.chmod(target, 0o600)
-        except OSError as exc:
-            warnings.warn(f"could not chmod 0600 on {target}: {exc}", RuntimeWarning, stacklevel=2)
+        _write_secret_file(target, pem, overwrite=overwrite)
         pub_hex = priv.public_key().public_bytes(
             encoding=_crypto_ser.Encoding.Raw,
             format=_crypto_ser.PublicFormat.Raw,
@@ -162,11 +201,7 @@ def generate_ed25519_keypair(
 
     if _HAVE_PYNACL:
         sk = _nacl_signing.SigningKey.generate()
-        target.write_text(bytes(sk).hex() + "\n", encoding="utf-8")
-        try:
-            os.chmod(target, 0o600)
-        except OSError as exc:
-            warnings.warn(f"could not chmod 0600 on {target}: {exc}", RuntimeWarning, stacklevel=2)
+        _write_secret_file(target, (bytes(sk).hex() + "\n").encode("utf-8"), overwrite=overwrite)
         pub_hex = bytes(sk.verify_key).hex()
         return {
             "ok": True,
@@ -336,9 +371,18 @@ class FlightReceipt:
         return out
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "FlightReceipt":
+    def from_dict(cls, data: Dict[str, Any]) -> FlightReceipt:
         if not isinstance(data, dict):
             raise ReceiptError("receipt must be a JSON object")
+        raw_payload = data.get("payload")
+        if not isinstance(raw_payload, dict):
+            raise ReceiptError("receipt 'payload' must be a JSON object")
+        raw_zmv = data.get("zero_media_verified", False)
+        raw_signed = data.get("signed", False)
+        if not isinstance(raw_zmv, bool):
+            raise ReceiptError("receipt 'zero_media_verified' must be a boolean")
+        if not isinstance(raw_signed, bool):
+            raise ReceiptError("receipt 'signed' must be a boolean")
         return cls(
             schema_version=str(data.get("schema_version") or ""),
             receipt_id=str(data.get("receipt_id") or ""),
@@ -346,10 +390,10 @@ class FlightReceipt:
             subject_kind=str(data.get("subject_kind") or ""),
             subject_id=str(data.get("subject_id") or ""),
             adapter=str(data.get("adapter") or "generic"),
-            zero_media_verified=bool(data.get("zero_media_verified", False)),
+            zero_media_verified=raw_zmv,
             content_sha256=str(data.get("content_sha256") or ""),
-            payload=dict(data.get("payload") or {}) if isinstance(data.get("payload"), dict) else {},
-            signed=bool(data.get("signed", False)),
+            payload=dict(raw_payload),
+            signed=raw_signed,
             algorithm=str(data.get("algorithm") or ""),
             signer_backend=str(data.get("signer_backend") or ""),
             public_key=str(data.get("public_key") or ""),
@@ -483,12 +527,16 @@ def verify_receipt(
             "errors": ["receipt must be a FlightReceipt or dict"],
         }
 
-    schema_ok = rec.schema_version == RECEIPT_SCHEMA_VERSION and bool(rec.content_sha256)
+    digest_lower = rec.content_sha256.strip().lower()
+    valid_digest_hex = len(digest_lower) == 64 and all(
+        c in "0123456789abcdef" for c in digest_lower
+    )
+    schema_ok = rec.schema_version == RECEIPT_SCHEMA_VERSION and valid_digest_hex
     if rec.schema_version != RECEIPT_SCHEMA_VERSION:
         errors.append(
             f"unsupported receipt schema_version {rec.schema_version!r} (expected {RECEIPT_SCHEMA_VERSION!r})"
         )
-    if not rec.content_sha256 or len(rec.content_sha256) != 64:
+    if not valid_digest_hex:
         errors.append("missing or malformed content_sha256")
 
     target_payload = external_payload if external_payload is not None else rec.payload
@@ -500,7 +548,11 @@ def verify_receipt(
         errors.append("receipt does not assert zero_media_verified=true")
 
     computed_sha256 = sha256_canonical(target_payload) if isinstance(target_payload, dict) else ""
-    content_ok = bool(computed_sha256) and (computed_sha256 == rec.content_sha256.lower())
+    content_ok = (
+        bool(computed_sha256)
+        and valid_digest_hex
+        and hmac.compare_digest(computed_sha256, digest_lower)
+    )
     if not content_ok:
         errors.append("content_sha256 mismatch (payload was modified after receipt creation)")
 
@@ -525,7 +577,7 @@ def verify_receipt(
             if not sig_ok:
                 errors.append(sig_err)
         if expected_norm is not None:
-            key_trusted = rec.public_key.strip().lower() == expected_norm
+            key_trusted = hmac.compare_digest(rec.public_key.strip().lower(), expected_norm)
             if not key_trusted:
                 errors.append("signer public_key does not match expected trusted key")
     else:
@@ -568,12 +620,20 @@ def write_receipt(receipt: FlightReceipt, path: Path) -> Path:
     """Atomically write a FlightReceipt JSON document to disk."""
     target = Path(path).expanduser()
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_suffix(target.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    tmp.replace(target)
+    content = json.dumps(receipt.to_dict(), indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", dir=str(target.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, target)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return target
 
 
@@ -612,7 +672,7 @@ def seal_directory_with_awseal(
     if awseal_bin:
         cmd = [awseal_bin, "sign", str(root)]
         if key_path is not None:
-            cmd.extend(["--key", str(key_path)])
+            cmd.extend(["--key-path", str(key_path)])
         if subject:
             cmd.extend(["--subject", subject])
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)

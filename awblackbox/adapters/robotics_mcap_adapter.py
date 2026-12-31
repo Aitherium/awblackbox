@@ -794,20 +794,27 @@ class RoboticsMcapAdapter:
             joint_torques = sig.get("joint_torques") if isinstance(sig.get("joint_torques"), dict) else {}
             all_jnames = sorted(set(joint_angles.keys()) | set(joint_torques.keys()) | set(joint_vel.keys()))
 
-            def _emit(ch_id: int, topic: str, data: Dict[str, Any]) -> None:
+            def _emit(
+                ch_id: int,
+                topic: str,
+                data: Dict[str, Any],
+                _idx: int = idx,
+                _rel_t: float = rel_t,
+                _log_ns: int = log_ns,
+            ) -> None:
                 nonlocal seq
                 seq += 1
                 msg_counts[ch_id] += 1
                 records.append(
                     {
                         "record_type": "message",
-                        "frame_index": idx,
-                        "t": round(rel_t, 5),
+                        "frame_index": _idx,
+                        "t": round(_rel_t, 5),
                         "channel_id": ch_id,
                         "topic": topic,
                         "sequence": seq,
-                        "log_time_ns": log_ns,
-                        "publish_time_ns": log_ns,
+                        "log_time_ns": _log_ns,
+                        "publish_time_ns": _log_ns,
                         "data": data,
                     }
                 )

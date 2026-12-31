@@ -15,6 +15,7 @@ import copy
 import hashlib
 import json
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -23,6 +24,27 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from .ring import BlackBoxRing
 
 DEFAULT_CANARY_TTL_S: float = 180.0
+
+
+def _atomic_write_private(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        try:
+            os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _config_sha256(cfg: Dict[str, Any]) -> str:
@@ -79,17 +101,8 @@ class ConfigStore:
 
     def save(self, data: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.config_path.with_suffix(self.config_path.suffix + ".tmp")
-            tmp.write_text(
-                json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            try:
-                tmp.chmod(0o600)
-            except OSError:
-                pass
-            tmp.replace(self.config_path)
+            content = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+            _atomic_write_private(self.config_path, content)
             return copy.deepcopy(data)
 
     def _read_history_raw(self) -> List[Dict[str, Any]]:
@@ -112,20 +125,13 @@ class ConfigStore:
         return entries
 
     def _append_history(self, entry: Dict[str, Any]) -> None:
-        self.history_path.parent.mkdir(parents=True, exist_ok=True)
         existing = self._read_history_raw()
         existing.append(entry)
         kept = existing[-self.max_history :]
-        tmp = self.history_path.with_suffix(".tmp")
-        tmp.write_text(
-            "".join(json.dumps(e, separators=(",", ":"), ensure_ascii=False) + "\n" for e in kept),
-            encoding="utf-8",
+        content = "".join(
+            json.dumps(e, separators=(",", ":"), ensure_ascii=False) + "\n" for e in kept
         )
-        try:
-            tmp.chmod(0o600)
-        except OSError:
-            pass
-        tmp.replace(self.history_path)
+        _atomic_write_private(self.history_path, content)
 
     def list_history(self, limit: int = 20) -> List[Dict[str, Any]]:
         """Return recent tune snapshots, newest first."""
